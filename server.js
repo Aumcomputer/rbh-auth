@@ -4,8 +4,7 @@ const express = require('express');
 const bodyParser = require('body-parser');
 const jwt = require('jsonwebtoken');
 const cookieParser = require('cookie-parser');
-const radius = require('radius');
-const dgram = require('dgram');
+const crypto = require('crypto');
 const mysql = require('mysql2/promise');
 const fs = require('fs');
 const redis = require('redis');
@@ -37,6 +36,16 @@ const pool_comcenter = mysql.createPool({
   queueLimit: 0
 });
 
+const pool_authen = mysql.createPool({
+  host: process.env.DB_HOST || '10.10.10.17',
+  user: process.env.DB_USER || 'authen',
+  password: process.env.DB_PASS || '',
+  database: process.env.DB_AUTHEN_NAME || 'authen',
+  waitForConnections: true,
+  connectionLimit: 10,
+  queueLimit: 0
+});
+
 const redisClient = redis.createClient({
   socket: {
     host: process.env.REDIS_HOST || '127.0.0.1',
@@ -51,8 +60,6 @@ redisClient.on('reconnecting', () => console.log('🔄 Redis reconnecting...'));
 redisClient.on('ready', () => console.log('✅ Redis connected and ready'));
 redisClient.connect().catch((err) => console.error('❌ Redis initial connect failed:', err.message));
 
-const RADIUS_SECRET = process.env.RADIUS_SECRET;
-const RADIUS_SERVER = process.env.RADIUS_SERVER;
 const JWT_SECRET = process.env.JWT_SECRET;
 const TOKEN_EXP = process.env.TOKEN_EXP || '24h';
 
@@ -349,7 +356,14 @@ app.post(['/rbhlogin', '/rbhlogin/otp'], async (req, res) => {
       await saveLoginLog(decoded.user, ipAddress, userAgent, 'SUCCESS', null, subdomain);
       
       // Issue real token
-      const realToken = jwt.sign({ user: decoded.user }, JWT_SECRET, { expiresIn: TOKEN_EXP });
+      const realToken = jwt.sign({
+        user: decoded.user,
+        fullname: decoded.fullname,
+        cid: decoded.cid,
+        department: decoded.department || null,
+        department_code: decoded.department_code || null,
+        user_type: decoded.user_type || 'internal'
+      }, JWT_SECRET, { expiresIn: TOKEN_EXP });
       res.cookie('rbh-auth', realToken, { 
         httpOnly: true,
         domain: process.env.COOKIE_DOMAIN || '.rajburi.org', 
@@ -414,6 +428,9 @@ app.post(['/rbhlogin', '/rbhlogin/otp'], async (req, res) => {
         user: decoded.user,
         fullname: decoded.fullname,
         lineid: decoded.lineid,
+        department: decoded.department || null,
+        department_code: decoded.department_code || null,
+        user_type: decoded.user_type || 'internal',
         has_line_rbh: decoded.has_line_rbh,
         has_moph_app: decoded.has_moph_app,
         has_moph_line: decoded.has_moph_line,
@@ -430,7 +447,7 @@ app.post(['/rbhlogin', '/rbhlogin/otp'], async (req, res) => {
     }
   }
 
-  // Case 3: Initial RADIUS Username & Password verification
+  // Case 3: Initial Username & Password verification (teamcom3_pis.users first, then authen.out_hospital_users)
   const { username, password, redirect: bodyRedirect } = req.body;
   const redirect = bodyRedirect || req.query.redirect || '/';
   
@@ -454,107 +471,84 @@ app.post(['/rbhlogin', '/rbhlogin/otp'], async (req, res) => {
       return res.redirect(`/rbhlogin?error=locked&redirect=${encodeURIComponent(redirect)}`);
     }
 
-    // 2. ส่ง Request ตรวจสอบสิทธิ์กับ RADIUS Server
-    const isAuthenticated = await new Promise((resolve, reject) => {
-      const packet = radius.encode({
-        code: 'Access-Request',
-        secret: RADIUS_SECRET,
-        attributes: [
-          ['NAS-IP-Address', '10.10.90.10'],
-          ['User-Name', username],
-          ['User-Password', password]
-        ]
-      });
+    // 2. ตรวจสอบ Username และ Password (MD5)
+    const rawPassword = password || '';
+    const md5Password = crypto.createHash('md5').update(rawPassword).digest('hex').toLowerCase();
 
-      const client = dgram.createSocket('udp4');
-      let isDone = false;
-      let retryTimer = null;
-      let overallTimeout = null;
+    let authenticatedUser = null;
 
-      const cleanup = () => {
-        isDone = true;
-        if (retryTimer) clearInterval(retryTimer);
-        if (overallTimeout) clearTimeout(overallTimeout);
-        try { client.close(); } catch (e) {}
-      };
+    // 2.1 ตรวจสอบจาก teamcom3_pis.users ก่อน
+    try {
+      const [pisRows] = await pool_comcenter.execute(
+        'SELECT id, username, password, fullname, userId AS lineid, cid, active FROM users WHERE username = ?',
+        [username]
+      );
 
-      // รอเวลารวมสูงสุด 6 วินาที (หากลองส่งซ้ำแล้วยังไม่ตอบ จึงจะตัด Timeout)
-      overallTimeout = setTimeout(() => {
-        if (!isDone) {
-          cleanup();
-          reject(new Error('RADIUS Server Timeout'));
+      if (pisRows.length > 0) {
+        const u = pisRows[0];
+        const storedPw = (u.password || '').trim().toLowerCase();
+        if (storedPw === md5Password || u.password === rawPassword) {
+          authenticatedUser = {
+            id: u.id,
+            username: u.username,
+            fullname: u.fullname || '',
+            cid: u.cid ? String(u.cid).trim() : '',
+            lineid: u.lineid || null,
+            department: 'โรงพยาบาลราชบุรี',
+            department_code: '10677',
+            active: u.active === 1 || u.active === '1' || u.active === true,
+            user_type: 'internal'
+          };
         }
-      }, 6000);
-
-      client.on('message', (msg) => {
-        if (isDone) return;
-        try {
-          const response = radius.decode({ packet: msg, secret: RADIUS_SECRET });
-          cleanup();
-          resolve(response.code === 'Access-Accept');
-        } catch (e) {
-          cleanup();
-          reject(e);
-        }
-      });
-
-      client.on('error', (err) => {
-        if (isDone) return;
-        cleanup();
-        reject(err);
-      });
-
-      const sendPacket = () => {
-        if (isDone) return;
-        client.send(packet, 0, packet.length, 1812, RADIUS_SERVER, (err) => {
-          if (err && !isDone) {
-            cleanup();
-            reject(err);
-          }
-        });
-      };
-
-      // ส่งครั้งแรกทันที
-      sendPacket();
-
-      // ยิงซ้ำอัตโนมัติทุก 2 วินาที (สูงสุด 2 ครั้ง) กรณี Packet ขากลับตกหล่น
-      let attempts = 1;
-      retryTimer = setInterval(() => {
-        if (isDone) return;
-        if (attempts < 3) {
-          attempts++;
-          sendPacket();
-        }
-      }, 2000);
-    });
-
-    // 3. จัดการผลลัพธ์หลังจากได้ข้อมูลจาก RADIUS
-    if (isAuthenticated) {
-      // Query User Data
-      let fullname = '', lineid = '', cid = '', isActive = false;
-      try {
-        const [userRows] = await pool_comcenter.execute('SELECT fullname, userId as lineid, cid, active FROM users WHERE username = ?', [username]);
-        if (userRows.length > 0) {
-          fullname = userRows[0].fullname;
-          lineid = userRows[0].lineid;
-          cid = userRows[0].cid;
-          isActive = userRows[0].active === 1 || userRows[0].active === '1' || userRows[0].active === true;
-        }
-      } catch (err) {
-        console.error('Error fetching user data:', err.message);
       }
+    } catch (dbErr) {
+      console.error('❌ Error checking teamcom3_pis.users:', dbErr.message);
+    }
 
-      // Check if user is inactive (active != 1) or user not found
-      if (!isActive) {
-        await saveLoginLog(username, ipAddress, userAgent, 'INACTIVE', 'User is suspended/inactive (active != 1)', subdomain);
+    // 2.2 ถ้าไม่เจอ ให้ตรวจสอบจาก authen.out_hospital_users
+    if (!authenticatedUser) {
+      try {
+        const [outRows] = await pool_authen.execute(
+          'SELECT id, username, password, fullname, cid, department, department_code, active FROM out_hospital_users WHERE username = ?',
+          [username]
+        );
+
+        if (outRows.length > 0) {
+          const u = outRows[0];
+          const storedPw = (u.password || '').trim().toLowerCase();
+          if (storedPw === md5Password || u.password === rawPassword) {
+            authenticatedUser = {
+              id: u.id,
+              username: u.username,
+              fullname: u.fullname || '',
+              cid: u.cid ? String(u.cid).trim() : '',
+              lineid: null,
+              department: u.department || null,
+              department_code: u.department_code || null,
+              active: u.active === 1 || u.active === '1' || u.active === true,
+              user_type: 'external'
+            };
+          }
+        }
+      } catch (dbErr) {
+        console.error('❌ Error checking authen.out_hospital_users:', dbErr.message);
+      }
+    }
+
+    // 3. จัดการผลลัพธ์การตรวจสอบสิทธิ์
+    if (authenticatedUser) {
+      // ตรวจสอบสถานะ active
+      if (!authenticatedUser.active) {
+        await saveLoginLog(username, ipAddress, userAgent, 'INACTIVE', `User is suspended/inactive [${authenticatedUser.user_type}]`, subdomain);
         return res.redirect(`/rbhlogin?error=inactive&redirect=${encodeURIComponent(redirect)}`);
       }
 
+      const { cid, lineid, fullname, department, department_code, user_type } = authenticatedUser;
 
       // Generate OTP and Ref
       const otp = Math.floor(100000 + Math.random() * 900000).toString(); // 6 digits
       const ref = Math.random().toString(36).substring(2, 8).toUpperCase(); // 6 chars
-      
+
       let has_moph_app = false;
       let has_moph_line = false;
       const has_line_rbh = !!lineid;
@@ -578,7 +572,7 @@ app.post(['/rbhlogin', '/rbhlogin/otp'], async (req, res) => {
       const isLineBackupEnabled = checkLineBackupEnabled();
       let sent_via_line_backup = false;
 
-      console.log(`[AUTH-FLOW] User: ${username}, CID: ${cid || 'none'}, LineID: ${lineid || 'none'}, MOPH hasMoph: ${hasMoph}, isLineBackupEnabled: ${isLineBackupEnabled}`);
+      console.log(`[AUTH-FLOW] User: ${username} (${user_type}), CID: ${cid || 'none'}, LineID: ${lineid || 'none'}, MOPH hasMoph: ${hasMoph}, isLineBackupEnabled: ${isLineBackupEnabled}`);
 
       // ระบบสำรอง (Backup): ถ้าส่ง MOPH ไม่ได้ (ระบบล่ม หรือไม่มี MOPH) และเปิดใช้งาน LINE Backup
       if (!hasMoph && isLineBackupEnabled) {
@@ -591,7 +585,7 @@ app.post(['/rbhlogin', '/rbhlogin/otp'], async (req, res) => {
             console.error(`❌ LINE Backup push failed for ${username}:`, lineRes.error);
           }
         } else {
-          console.warn(`⚠️ User ${username} does not have lineid registered in users table. Cannot send LINE backup.`);
+          console.warn(`⚠️ User ${username} does not have lineid registered. Cannot send LINE backup.`);
         }
       }
 
@@ -603,9 +597,9 @@ app.post(['/rbhlogin', '/rbhlogin/otp'], async (req, res) => {
         await saveLoginLog(username, ipAddress, userAgent, 'NO_MOPH', noMophMsg, subdomain);
       } else {
         if (sent_via_line_backup) {
-          await saveLoginLog(username, ipAddress, userAgent, 'OTP_SENT', 'OTP sent via LINE (Backup)', subdomain);
+          await saveLoginLog(username, ipAddress, userAgent, 'OTP_SENT', `OTP sent via LINE (Backup) [${user_type}]`, subdomain);
         } else {
-          const mophDetails = `OTP sent (App: ${has_moph_app ? 'Yes' : 'No'}, Line: ${has_moph_line ? 'Yes' : 'No'})`;
+          const mophDetails = `OTP sent (App: ${has_moph_app ? 'Yes' : 'No'}, Line: ${has_moph_line ? 'Yes' : 'No'}) [${user_type}]`;
           await saveLoginLog(username, ipAddress, userAgent, 'OTP_SENT', mophDetails, subdomain);
         }
 
@@ -623,22 +617,25 @@ app.post(['/rbhlogin', '/rbhlogin/otp'], async (req, res) => {
         user: username, 
         fullname, 
         lineid,
+        department,
+        department_code,
+        user_type,
         has_line_rbh, 
         has_moph_app, 
-        has_moph_line,
+        has_moph_line, 
         sent_via_line_backup,
         cid,
         noMoph,
         ref,
         redirect 
       }, JWT_SECRET, { expiresIn: '5m' });
-      
+
       return res.redirect(`/rbhlogin?action=otp-status&token=${tempToken}`);
-      
+
     } else {
       const remainingAttempts = MAX_FAILED_ATTEMPTS - (failCount + 1);
-      await saveLoginLog(username, ipAddress, userAgent, 'FAILED', 'RADIUS Access-Reject', subdomain);
-      
+      await saveLoginLog(username, ipAddress, userAgent, 'FAILED', 'Invalid username or password', subdomain);
+
       if (remainingAttempts <= 0) {
         return res.redirect(`/rbhlogin?error=locked&redirect=${encodeURIComponent(redirect)}`);
       } else {
