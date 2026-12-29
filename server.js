@@ -62,6 +62,7 @@ redisClient.connect().catch((err) => console.error('❌ Redis initial connect fa
 
 const JWT_SECRET = process.env.JWT_SECRET;
 const TOKEN_EXP = process.env.TOKEN_EXP || '24h';
+const MOPH_TIMEOUT_MS = parseInt(process.env.MOPH_TIMEOUT_MS, 10) || 20000;
 
 
 async function saveLoginLog(username, ip, userAgent, status, errorMessage = null, subdomain = null) {
@@ -78,6 +79,7 @@ async function saveLoginLog(username, ip, userAgent, status, errorMessage = null
 
 
 async function sendMophAlert(cid, text, html, appPushText) {
+  const startTime = Date.now();
   try {
     const safeCid = String(cid).trim();
     const payload = {
@@ -97,24 +99,53 @@ async function sendMophAlert(cid, text, html, appPushText) {
         'Content-Type': 'application/json'
       },
       body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(5000)
+      signal: AbortSignal.timeout(MOPH_TIMEOUT_MS)
     });
 
+    const elapsed = Date.now() - startTime;
     const responseText = await response.text();
     let data = {};
     try {
       data = JSON.parse(responseText);
     } catch (parseErr) {
-      console.error(`⚠️ MOPH Alert API returned non-JSON [HTTP ${response.status}]:`, responseText.substring(0, 250));
-      return { success: false, data: {} };
+      console.error(`⚠️ MOPH Alert API returned non-JSON [HTTP ${response.status}, ${elapsed}ms]:`, responseText.substring(0, 250));
+      return { success: false, timedOut: false, data: {} };
     }
 
-    console.log(`📬 MOPH Alert Response [CID: ${safeCid}]:`, JSON.stringify(data));
-    return { success: response.ok, data };
+    console.log(`📬 MOPH Alert Response [CID: ${safeCid}, HTTP ${response.status}, ${elapsed}ms]:`, JSON.stringify(data));
+    return { success: response.ok, timedOut: false, data };
   } catch (err) {
-    console.error('❌ MOPH Alert failed:', err.message);
-    return { success: false, data: {} };
+    const elapsed = Date.now() - startTime;
+    const isTimeout = err.name === 'TimeoutError' || err.name === 'AbortError' || String(err.message || '').toLowerCase().includes('timeout');
+    console.error(`❌ MOPH Alert failed${isTimeout ? ` (Timeout after ${elapsed}ms / limit ${MOPH_TIMEOUT_MS}ms)` : ` (${elapsed}ms)`}:`, err.message);
+    return { success: false, timedOut: isTimeout, data: {} };
   }
+}
+
+function parseMophAlertSuccess(alertRes) {
+  let has_moph_app = false;
+  let has_moph_line = false;
+  if (alertRes && alertRes.success && alertRes.data) {
+    const appMsg = String(alertRes.data.app_message || '').toLowerCase();
+    const lineMsg = String(alertRes.data.line_message || '').toLowerCase();
+    has_moph_app = appMsg.includes('success');
+    has_moph_line = lineMsg.includes('success');
+
+    if (!has_moph_app && !has_moph_line) {
+      const summarySuccess = alertRes.data.summary && Number(alertRes.data.summary.success) > 0;
+      const resultsSuccess = Array.isArray(alertRes.data.results) &&
+        alertRes.data.results.some((r) => String(r.status || '').toLowerCase() === 'success');
+      if (summarySuccess || resultsSuccess) {
+        has_moph_line = true;
+      }
+    }
+  }
+  return {
+    has_moph_app,
+    has_moph_line,
+    hasMoph: has_moph_app || has_moph_line,
+    timedOut: Boolean(alertRes && alertRes.timedOut)
+  };
 }
 
 async function sendLineRBHC(lineid, text) {
@@ -205,7 +236,9 @@ function renderOtpPage(res, token, decoded, errorMessage = '', successMessage = 
 
       const channelNotice = decoded.sent_via_line_backup
         ? 'ระบบได้ส่งรหัส OTP ไปยัง LINE RBH Connext ของท่านแล้ว (ระบบสำรอง)'
-        : 'ระบบได้ส่งรหัส OTP ไปยังหมอพร้อมของท่านแล้ว';
+        : decoded.moph_timeout
+          ? 'ระบบหมอพร้อมตอบกลับช้ากว่าปกติ หากท่านได้รับรหัส OTP ทางหมอพร้อมแล้ว สามารถกรอกเพื่อยืนยันได้ทันที หรือกดขอรหัสใหม่'
+          : 'ระบบได้ส่งรหัส OTP ไปยังหมอพร้อมของท่านแล้ว';
 
       const formHtml = `
         <h2>ยืนยันรหัส OTP</h2>
@@ -269,7 +302,9 @@ app.get(['/rbhlogin', '/rbhlogin/otp'], (req, res) => {
       if (req.query.resend === 'success') {
         successMsg = decoded.sent_via_line_backup
           ? 'ส่งรหัส OTP ใหม่ไปยัง LINE RBH Connext แล้ว (ระบบสำรอง)'
-          : 'ส่งรหัส OTP ใหม่ไปยังหมอพร้อมแล้ว';
+          : decoded.moph_timeout
+            ? 'ส่งคำขอรหัส OTP ใหม่แล้ว (หมอพร้อมตอบกลับช้ากว่าปกติ กรุณาตรวจสอบข้อความในหมอพร้อม)'
+            : 'ส่งรหัส OTP ใหม่ไปยังหมอพร้อมแล้ว';
       }
       return renderOtpPage(res, token, decoded, '', successMsg);
     } catch (err) {
@@ -405,13 +440,13 @@ app.post(['/rbhlogin', '/rbhlogin/otp'], async (req, res) => {
       const appPushText = `รหัส OTP ของคุณคือ ${newOtp}`;
 
       let mophSuccess = false;
+      let mophTimedOut = false;
+      let moph_timeout = false;
       if (decoded.cid && !sent_via_line_backup) {
         const alertRes = await sendMophAlert(decoded.cid, msgText, msgHtml, appPushText);
-        if (alertRes.success && alertRes.data) {
-          const appMsg = (alertRes.data.app_message || '').toLowerCase();
-          const lineMsg = (alertRes.data.line_message || '').toLowerCase();
-          mophSuccess = appMsg.includes('success') || lineMsg.includes('success');
-        }
+        const mophResult = parseMophAlertSuccess(alertRes);
+        mophSuccess = mophResult.hasMoph;
+        mophTimedOut = mophResult.timedOut;
       }
 
       if (!mophSuccess && isLineBackupEnabled && decoded.lineid) {
@@ -422,6 +457,9 @@ app.post(['/rbhlogin', '/rbhlogin/otp'], async (req, res) => {
         }
       } else if (mophSuccess) {
         await saveLoginLog(decoded.user, ipAddress, userAgent, 'OTP_SENT', 'OTP resent', subdomain);
+      } else if (!sent_via_line_backup && mophTimedOut) {
+        moph_timeout = true;
+        await saveLoginLog(decoded.user, ipAddress, userAgent, 'OTP_SENT', `OTP resent (MOPH timeout ${MOPH_TIMEOUT_MS}ms)`, subdomain);
       }
 
       const newTempToken = jwt.sign({
@@ -435,6 +473,7 @@ app.post(['/rbhlogin', '/rbhlogin/otp'], async (req, res) => {
         has_moph_app: decoded.has_moph_app,
         has_moph_line: decoded.has_moph_line,
         sent_via_line_backup: sent_via_line_backup,
+        moph_timeout: moph_timeout,
         cid: decoded.cid,
         noMoph: false,
         ref: newRef,
@@ -551,6 +590,8 @@ app.post(['/rbhlogin', '/rbhlogin/otp'], async (req, res) => {
 
       let has_moph_app = false;
       let has_moph_line = false;
+      let hasMoph = false;
+      let mophTimedOut = false;
       const has_line_rbh = !!lineid;
 
       const msgText = `รหัส OTP ของคุณคือ ${otp}\n(Ref: ${ref})\nRatchaburi Hospital`;
@@ -559,20 +600,17 @@ app.post(['/rbhlogin', '/rbhlogin/otp'], async (req, res) => {
 
       if (cid) {
         const alertRes = await sendMophAlert(cid, msgText, msgHtml, appPushText);
-        if (alertRes.success && alertRes.data) {
-          const appMsg = (alertRes.data.app_message || '').toLowerCase();
-          const lineMsg = (alertRes.data.line_message || '').toLowerCase();
-          has_moph_app = appMsg.includes('success');
-          has_moph_line = lineMsg.includes('success');
-        }
+        const mophResult = parseMophAlertSuccess(alertRes);
+        has_moph_app = mophResult.has_moph_app;
+        has_moph_line = mophResult.has_moph_line;
+        hasMoph = mophResult.hasMoph;
+        mophTimedOut = mophResult.timedOut;
       }
 
-      // ตรวจสอบว่ามีอย่างใดอย่างหนึ่ง (App หมอพร้อม หรือ Line หมอพร้อม)
-      const hasMoph = has_moph_app || has_moph_line;
       const isLineBackupEnabled = checkLineBackupEnabled();
       let sent_via_line_backup = false;
 
-      console.log(`[AUTH-FLOW] User: ${username} (${user_type}), CID: ${cid || 'none'}, LineID: ${lineid || 'none'}, MOPH hasMoph: ${hasMoph}, isLineBackupEnabled: ${isLineBackupEnabled}`);
+      console.log(`[AUTH-FLOW] User: ${username} (${user_type}), CID: ${cid || 'none'}, LineID: ${lineid || 'none'}, MOPH hasMoph: ${hasMoph}, timedOut: ${mophTimedOut}, isLineBackupEnabled: ${isLineBackupEnabled}`);
 
       // ระบบสำรอง (Backup): ถ้าส่ง MOPH ไม่ได้ (ระบบล่ม หรือไม่มี MOPH) และเปิดใช้งาน LINE Backup
       if (!hasMoph && isLineBackupEnabled) {
@@ -589,7 +627,8 @@ app.post(['/rbhlogin', '/rbhlogin/otp'], async (req, res) => {
         }
       }
 
-      const canProceed = hasMoph || sent_via_line_backup;
+      const moph_timeout = !hasMoph && !sent_via_line_backup && mophTimedOut;
+      const canProceed = hasMoph || sent_via_line_backup || moph_timeout;
       const noMoph = !canProceed;
 
       if (noMoph) {
@@ -598,6 +637,8 @@ app.post(['/rbhlogin', '/rbhlogin/otp'], async (req, res) => {
       } else {
         if (sent_via_line_backup) {
           await saveLoginLog(username, ipAddress, userAgent, 'OTP_SENT', `OTP sent via LINE (Backup) [${user_type}]`, subdomain);
+        } else if (moph_timeout) {
+          await saveLoginLog(username, ipAddress, userAgent, 'OTP_SENT', `MOPH API timeout (${MOPH_TIMEOUT_MS}ms) - OTP saved [${user_type}]`, subdomain);
         } else {
           const mophDetails = `OTP sent (App: ${has_moph_app ? 'Yes' : 'No'}, Line: ${has_moph_line ? 'Yes' : 'No'}) [${user_type}]`;
           await saveLoginLog(username, ipAddress, userAgent, 'OTP_SENT', mophDetails, subdomain);
@@ -624,6 +665,7 @@ app.post(['/rbhlogin', '/rbhlogin/otp'], async (req, res) => {
         has_moph_app, 
         has_moph_line, 
         sent_via_line_backup,
+        moph_timeout,
         cid,
         noMoph,
         ref,
@@ -672,4 +714,5 @@ app.listen(PORT, () => {
   console.log(`🚀 Auth server listening on port ${PORT}`);
   console.log(`📱 LINE Backup Enabled: ${checkLineBackupEnabled() ? 'YES' : 'NO'}`);
   console.log(`🔑 RBHC Token Present: ${Boolean((process.env.RBHC_LINE_TOKEN || '').trim()) ? 'YES' : 'NO'}`);
+  console.log(`⏱️ MOPH API Timeout: ${MOPH_TIMEOUT_MS}ms`);
 });
